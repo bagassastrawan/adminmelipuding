@@ -57,3 +57,20 @@ input[type="date"] {
     animation-duration: 0.01ms !important;
   }
 }
+/* Cetak laporan: hanya isi halaman yang tercetak, sidebar & tombol disembunyikan. */
+@media print {
+  aside,
+  .no-print {
+    display: none !important;
+  }
+  main {
+    padding: 0 !important;
+    max-width: none !important;
+  }
+  body {
+    background: #fff !important;
+  }
+  section {
+    break-inside: avoid;
+  }
+}
