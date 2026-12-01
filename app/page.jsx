@@ -26,6 +26,10 @@ import {
   ArrowUpRight,
   Package,
   MousePointerClick,
+  ChevronDown,
+  ChevronUp,
+  FileSpreadsheet,
+  FileText,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -40,6 +44,7 @@ import {
   Cell,
   ReferenceLine,
 } from 'recharts';
+import * as XLSX from 'xlsx';
 import { supabase, checkSupabase } from '@/lib/supabase';
 
 // ============================================================================
@@ -54,6 +59,17 @@ const formatIDR = (val) =>
     currency: 'IDR',
     maximumFractionDigits: 0,
   }).format(val || 0);
+// Hitung ringkasan dari daftar batch + pengeluaran. Dipakai global (Dashboard) dan per bulan (Laporan).
+const calcFinancials = (list, exps) => {
+  const unpaidReceivables = list
+    .filter((b) => b.status === 'RECONCILED' && b.payment_status === 'UNPAID')
+    .reduce((sum, b) => sum + b.total_bill, 0);
+  const realCashIn = list
+    .filter((b) => b.status === 'RECONCILED' && b.payment_status === 'PAID')
+    .reduce((sum, b) => sum + b.total_bill, 0);
+  const totalExpenses = exps.reduce((sum, e) => sum + e.amount, 0);
+  return { unpaidReceivables, realCashIn, totalExpenses, netCash: realCashIn - totalExpenses, projectedProfit: realCashIn + unpaidReceivables - totalExpenses };
+};
 
 // Tanggal lokal. toISOString() memakai UTC, sehingga sebelum 08:00 WITA masih tanggal kemarin.
 const todayStr = () => {
@@ -75,6 +91,19 @@ const parseCmdDate = (str) => {
     d.getDate()
   ).padStart(2, '0')}`;
 };
+// Batas arsip dashboard: batch lunas sebelum tanggal ini disembunyikan dari Dashboard.
+const archiveCutoff = () => {
+  const d = new Date();
+  d.setDate(d.getDate() - 7);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+// Arsip = sudah rekonsiliasi + lunas + tanggal lunas > 7 hari lalu. paid_at null tidak diarsip.
+const isSettledArchive = (b) =>
+  b.status === 'RECONCILED' &&
+  b.payment_status === 'PAID' &&
+  !!b.paid_at &&
+  String(b.paid_at).slice(0, 10) < archiveCutoff();
+
 
 const EXPENSE_COLORS = {
   'Bahan Baku Utama': '#5C3A21',
@@ -225,6 +254,10 @@ export default function App() {
 
   const [deleteDialog, setDeleteDialog] = useState(null);
   const [selectedIntents, setSelectedIntents] = useState({});
+  // Riwayat per kartu outlet: outlet.id -> true bila dibuka (default tertutup).
+  const [expandedOutlets, setExpandedOutlets] = useState({});
+  // Filter bulan laporan (format YYYY-MM; '' = semua). Layar, PDF & Excel ikut filter ini.
+  const [reportMonth, setReportMonth] = useState('');
 
   // ============================================================================
   // COMPUTED BATCHES & FINANCIAL SUMMARY
@@ -248,27 +281,37 @@ export default function App() {
     });
   }, [batches, outlets, products]);
 
-  const financials = useMemo(() => {
-    const unpaidReceivables = enrichedBatches
-      .filter((b) => b.status === 'RECONCILED' && b.payment_status === 'UNPAID')
-      .reduce((sum, b) => sum + b.total_bill, 0);
+  const financials = useMemo(() => calcFinancials(enrichedBatches, expenses), [enrichedBatches, expenses]);
+  // Sumber data Laporan: disaring reportMonth agar layar, PDF & Excel satu periode yang sama.
+  const reportBatches = useMemo(
+    () => (reportMonth ? enrichedBatches.filter((b) => String(b.date || '').slice(0, 7) === reportMonth) : enrichedBatches),
+    [enrichedBatches, reportMonth]
+  );
+  const reportExpenses = useMemo(
+    () => (reportMonth ? expenses.filter((e) => String(e.date || '').slice(0, 7) === reportMonth) : expenses),
+    [expenses, reportMonth]
+  );
+  const reportFinancials = useMemo(() => calcFinancials(reportBatches, reportExpenses), [reportBatches, reportExpenses]);
+  // Rekap per outlet: dipakai tabel Laporan di layar DAN file Excel agar angkanya identik.
+  const outletRecap = useMemo(
+    () =>
+      outlets.map((o) => {
+        const ob = reportBatches.filter((b) => b.outlet_id === o.id);
+        const paid = ob.filter((b) => b.status === 'RECONCILED' && b.payment_status === 'PAID');
+        const unpaid = ob.filter((b) => b.status === 'RECONCILED' && b.payment_status === 'UNPAID');
+        return {
+          id: o.id,
+          name: o.name,
+          drop: ob.reduce((s, b) => s + b.qty_drop, 0),
+          ret: ob.reduce((s, b) => s + (b.qty_returned || 0), 0),
+          sold: ob.reduce((s, b) => s + b.qty_sold, 0),
+          paid: paid.reduce((s, b) => s + b.total_bill, 0),
+          unpaid: unpaid.reduce((s, b) => s + b.total_bill, 0),
+        };
+      }),
+    [outlets, reportBatches]
+  );
 
-    const realCashIn = enrichedBatches
-      .filter((b) => b.status === 'RECONCILED' && b.payment_status === 'PAID')
-      .reduce((sum, b) => sum + b.total_bill, 0);
-
-    const totalExpenses = expenses.reduce((sum, e) => sum + e.amount, 0);
-    const netCash = realCashIn - totalExpenses;
-    const projectedProfit = realCashIn + unpaidReceivables - totalExpenses;
-
-    return {
-      unpaidReceivables,
-      realCashIn,
-      totalExpenses,
-      netCash,
-      projectedProfit,
-    };
-  }, [enrichedBatches, expenses]);
 
   const pendingAiLogs = useMemo(
     () => aiLogs.filter((l) => l.status === 'PENDING'),
@@ -1130,18 +1173,18 @@ export default function App() {
   // CHARTS & COMBINED TRANSACTIONS LEDGER
   // ============================================================================
   const barChartData = [
-    { name: 'Uang masuk', nominal: financials.realCashIn, fill: '#141414' },
-    { name: 'Piutang', nominal: financials.unpaidReceivables, fill: '#8A8A8A' },
-    { name: 'Belanja bahan', nominal: financials.totalExpenses, fill: '#8A8A8A' },
+    { name: 'Uang masuk', nominal: reportFinancials.realCashIn, fill: '#141414' },
+    { name: 'Piutang', nominal: reportFinancials.unpaidReceivables, fill: '#8A8A8A' },
+    { name: 'Belanja bahan', nominal: reportFinancials.totalExpenses, fill: '#8A8A8A' },
     {
       name: 'Kas bersih',
-      nominal: financials.netCash,
-      fill: financials.netCash < 0 ? '#C4242A' : '#5C3A21',
+      nominal: reportFinancials.netCash,
+      fill: reportFinancials.netCash < 0 ? '#C4242A' : '#5C3A21',
     },
   ];
 
   const pieChartData = useMemo(() => {
-    const grouped = expenses.reduce((acc, item) => {
+    const grouped = reportExpenses.reduce((acc, item) => {
       acc[item.category] = (acc[item.category] || 0) + item.amount;
       return acc;
     }, {});
@@ -1150,7 +1193,7 @@ export default function App() {
       value,
       color: EXPENSE_COLORS[name] || '#141414',
     }));
-  }, [expenses]);
+  }, [reportExpenses]);
 
   // Unified Transaction List (Uang Masuk, Piutang, Uang Keluar)
   const unifiedTransactions = useMemo(() => {
@@ -1196,6 +1239,62 @@ export default function App() {
       return true;
     });
   }, [unifiedTransactions, txFilter, txOutletFilter]);
+
+  // Unduh arsip laporan (.xlsx). Data dihapus tiap bulan — file ini yang tersisa.
+  const handleDownloadExcel = () => {
+    const tgl = todayStr();
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Laporan Melpud', `Tanggal unduh: ${tgl}`, reportMonth ? `Periode: ${reportMonth}` : 'Periode: Semua'],
+        ['Uang masuk (lunas)', reportFinancials.realCashIn],
+        ['Piutang (belum dibayar)', reportFinancials.unpaidReceivables],
+        ['Belanja bahan', reportFinancials.totalExpenses],
+        ['Kas bersih', reportFinancials.netCash],
+      ]),
+      'Ringkasan'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Outlet', 'Titip (cup)', 'Retur (cup)', 'Terjual (cup)', 'Dibayar (Rp)', 'Belum dibayar (Rp)'],
+        ...outletRecap.map((r) => [r.name, r.drop, r.ret, r.sold, r.paid, r.unpaid]),
+      ]),
+      'Per Outlet'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Tanggal', 'Outlet', 'Varian', 'Titip', 'Sisa', 'Terjual', 'Total (Rp)', 'Status', 'Tgl lunas'],
+        ...[...reportBatches]
+          .sort((a, b) => String(a.date).localeCompare(String(b.date)))
+          .map((b) => [
+            b.date,
+            b.outlet_name,
+            b.product_name,
+            b.qty_drop,
+            b.qty_returned ?? '',
+            b.qty_sold,
+            b.total_bill,
+            b.status === 'ACTIVE' ? 'Aktif' : b.payment_status === 'PAID' ? 'Lunas' : 'Belum dibayar',
+            b.paid_at || '',
+          ]),
+      ]),
+      'Rincian Batch'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Tanggal', 'Deskripsi', 'Kategori', 'Nominal (Rp)'],
+        ...[...reportExpenses]
+          .sort((a, b) => String(a.date).localeCompare(String(b.date)))
+          .map((e) => [e.date, e.description, e.category, e.amount]),
+      ]),
+      'Pengeluaran'
+    );
+    XLSX.writeFile(wb, reportMonth ? `Laporan-Melpud-${reportMonth}.xlsx` : `Laporan-Melpud-${tgl}.xlsx`);
+  };
 
   return (
     <div className="min-h-screen bg-[#F4F3F0] text-[#141414] flex flex-col md:flex-row font-sans">
@@ -1323,7 +1422,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => handleSettleAllOutlet('ALL')}
-                    className="mt-3 h-8 px-3 rounded-md border border-[#D4D3CF] text-xs font-medium text-[#141414] hover:bg-[#F4F3F0] transition-colors"
+                    className="mt-3 h-11 sm:h-8 px-3 rounded-md border border-[#D4D3CF] text-xs font-medium text-[#141414] hover:bg-[#F4F3F0] transition-colors"
                   >
                     Lunasi semua
                   </button>
@@ -1381,9 +1480,9 @@ export default function App() {
                 </span>
               </div>
 
-              <div className="bg-white border border-[#E6E5E2] rounded-lg divide-y divide-[#F0EFEC]">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {outlets.map((outlet) => {
-                  const obatches = enrichedBatches.filter((b) => b.outlet_id === outlet.id);
+                  const obatches = enrichedBatches.filter((b) => b.outlet_id === outlet.id && !isSettledArchive(b));
                   const activeBatch = obatches.find((b) => b.status === 'ACTIVE');
                   // Akumulasi piutang berjalan: seluruh batch RECONCILED + UNPAID
                   // milik outlet ini, termasuk yang menumpuk dari hari-hari sebelumnya.
@@ -1392,6 +1491,9 @@ export default function App() {
                   );
                   const unpaidTotal = unpaidBatches.reduce((sum, b) => sum + b.total_bill, 0);
                   const unpaidOlder = unpaidBatches.filter((b) => b.date < todayStr()).length;
+                  const archivedCount = enrichedBatches.filter((b) => b.outlet_id === outlet.id && isSettledArchive(b)).length;
+                  const activeRows = obatches.filter((b) => b.status === 'ACTIVE');
+                  const historyRows = obatches.filter((b) => b.status !== 'ACTIVE');
 
                   return (
                     <div
@@ -1404,7 +1506,7 @@ export default function App() {
                           date: todayStr(),
                         });
                       }}
-                      className="px-5 py-4 hover:bg-[#FAFAF9] transition-colors cursor-pointer"
+                      className="bg-white border border-[#E6E5E2] rounded-xl px-4 py-4 hover:bg-[#FAFAF9] active:scale-[0.99] transition cursor-pointer"
                     >
                       <div className="flex flex-col gap-4 lg:grid lg:grid-cols-[minmax(0,13rem)_1fr] lg:gap-8 lg:items-start">
                         <div className="space-y-3">
@@ -1450,7 +1552,7 @@ export default function App() {
                                   setReconcileModal(activeBatch);
                                   setReconcileForm({ qtyReturned: 2, paidNow: false });
                                 }}
-                                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-[#D4D3CF] text-xs font-medium text-[#141414] hover:bg-[#F4F3F0] transition-colors"
+                                className="inline-flex items-center gap-1.5 h-11 sm:h-8 px-3 rounded-md border border-[#D4D3CF] text-xs font-medium text-[#141414] hover:bg-[#F4F3F0] transition-colors"
                               >
                                 <RotateCcw className="w-3.5 h-3.5" /> Cek sisa ({activeBatch.qty_drop} cup)
                               </button>
@@ -1460,7 +1562,7 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={() => handleSettleAllOutlet(outlet.id)}
-                                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-[#D4D3CF] text-xs font-medium text-[#141414] hover:bg-[#F4F3F0] transition-colors"
+                                className="inline-flex items-center gap-1.5 h-11 sm:h-8 px-3 rounded-md border border-[#D4D3CF] text-xs font-medium text-[#141414] hover:bg-[#F4F3F0] transition-colors"
                               >
                                 <CheckCircle2 className="w-3.5 h-3.5" /> Lunasi{' '}
                                 {formatIDR(unpaidTotal)}
@@ -1480,11 +1582,14 @@ export default function App() {
                           </p>
                           {obatches.length === 0 ? (
                             <p className="text-xs text-[#6B6B6B] italic py-2">
-                              Belum ada riwayat penitipan. Klik kartu ini untuk menitipkan pudding.
+                              {archivedCount > 0
+                                ? 'Riwayat yang sudah lunas lebih dari 7 hari disembunyikan — lihat di Laporan & Riwayat transaksi.'
+                                : 'Belum ada riwayat penitipan. Klik kartu ini untuk menitipkan pudding.'}
                             </p>
                           ) : (
+                            <>
                             <div className="max-h-56 overflow-y-auto">
-                              {obatches.map((b) => (
+                              {(expandedOutlets[outlet.id] ? obatches : activeRows).map((b) => (
                                 <div
                                   key={b.id}
                                   className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 py-2.5 border-t border-[#F0EFEC] text-xs"
@@ -1516,7 +1621,7 @@ export default function App() {
                                           setReconcileModal(b);
                                           setReconcileForm({ qtyReturned: 2, paidNow: false });
                                         }}
-                                        className="h-7 px-2.5 rounded-md border border-[#D4D3CF] text-xs font-medium text-[#141414] hover:bg-[#F4F3F0] transition-colors"
+                                        className="h-9 sm:h-7 px-3 sm:px-2.5 rounded-md border border-[#D4D3CF] text-xs font-medium text-[#141414] hover:bg-[#F4F3F0] transition-colors"
                                       >
                                         Input sisa
                                       </button>
@@ -1524,7 +1629,7 @@ export default function App() {
                                       <button
                                         type="button"
                                         onClick={() => handleTogglePaymentStatus(b)}
-                                        className={`h-6 px-2 rounded-full text-xs font-medium border ${
+                                        className={`h-8 sm:h-6 px-2.5 sm:px-2 rounded-full text-xs font-medium border ${
                                           b.payment_status === 'PAID'
                                             ? 'bg-[#E7F3E9] text-[#1E5B24] border-[#CDE6D2]'
                                             : 'bg-[#FFFBEB] text-[#92400E] border-[#FDE68A]'
@@ -1543,7 +1648,7 @@ export default function App() {
                                           qty_returned: b.qty_returned ?? 0,
                                         });
                                       }}
-                                      className="p-1.5 rounded-md text-[#6B6B6B] hover:bg-[#F0EFEC] hover:text-[#141414] transition-colors"
+                                      className="p-2.5 sm:p-1.5 rounded-md text-[#6B6B6B] hover:bg-[#F0EFEC] hover:text-[#141414] transition-colors"
                                       title="Edit titipan"
                                       aria-label={`Edit titipan ${outlet.name} ${b.date}`}
                                     >
@@ -1558,7 +1663,7 @@ export default function App() {
                                           title: `Titipan ${outlet.name} (${b.date})`,
                                         })
                                       }
-                                      className="p-1.5 rounded-md text-[#6B6B6B] hover:bg-[#F0EFEC] hover:text-[#C4242A] transition-colors"
+                                      className="p-2.5 sm:p-1.5 rounded-md text-[#6B6B6B] hover:bg-[#F0EFEC] hover:text-[#C4242A] transition-colors"
                                       title="Hapus titipan"
                                       aria-label={`Hapus titipan ${outlet.name} ${b.date}`}
                                     >
@@ -1568,7 +1673,23 @@ export default function App() {
                                 </div>
                               ))}
                             </div>
-                          )}
+                            {historyRows.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setExpandedOutlets((p) => ({ ...p, [outlet.id]: !p[outlet.id] }));
+                                }}
+                                className="mt-1 inline-flex items-center gap-1.5 h-9 sm:h-7 px-3 sm:px-2.5 rounded-md border border-[#D4D3CF] text-xs font-medium text-[#141414] hover:bg-[#F4F3F0] transition-colors"
+                              >
+                                {expandedOutlets[outlet.id] ? (
+                                  <><ChevronUp className="w-3.5 h-3.5" /> Sembunyikan riwayat</>
+                                ) : (
+                                  <><ChevronDown className="w-3.5 h-3.5" /> Lihat riwayat ({historyRows.length})</>
+                                )}
+                              </button>
+                            )}
+                            </>)}
                         </div>
                       </div>
                     </div>
@@ -1584,13 +1705,54 @@ export default function App() {
         =================================================================== */}
         {activeTab === 'reports' && (
           <div className="space-y-6">
-            <div>
-              <h1 className="text-2xl font-semibold tracking-tight text-[#141414]">
-                Laporan
-              </h1>
-              <p className="text-sm text-[#6B6B6B] mt-1">
-                Pemasukan, piutang, belanja bahan, dan performa tiap outlet.
-              </p>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h1 className="text-2xl font-semibold tracking-tight text-[#141414]">
+                  Laporan
+                </h1>
+                <p className="text-sm text-[#6B6B6B] mt-1">
+                  Pemasukan, piutang, belanja bahan, dan performa tiap outlet.
+                  {reportMonth && ` Periode: ${new Date(`${reportMonth}-01`).toLocaleDateString('id-ID', { month: 'long', year: 'numeric' })}.`}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 no-print">
+                <label htmlFor="report-month" className="text-xs font-medium text-[#6B6B6B]">
+                  Periode
+                </label>
+                <input
+                  id="report-month"
+                  type="month"
+                  value={reportMonth}
+                  onChange={(e) => setReportMonth(e.target.value)}
+                  className="h-11 sm:h-10 px-3 rounded-md border border-[#D4D3CF] bg-white text-xs font-medium text-[#141414]"
+                />
+                {reportMonth && (
+                  <button
+                    type="button"
+                    onClick={() => setReportMonth('')}
+                    className="inline-flex items-center h-11 sm:h-10 px-3 rounded-md border border-[#D4D3CF] text-xs font-medium text-[#6B6B6B] hover:bg-[#F4F3F0] transition-colors"
+                  >
+                    Semua
+                  </button>
+                )}
+              <div className="flex flex-wrap gap-2 no-print">
+                <button
+                  type="button"
+                  onClick={handleDownloadExcel}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-md text-xs font-bold bg-white border border-[#D4D3CF] text-[#141414] hover:bg-[#F4F3F0]"
+                >
+                  <FileSpreadsheet className="w-4 h-4" /> Unduh Excel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  title="Buka dialog cetak, lalu pilih Simpan sebagai PDF"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-md text-xs font-bold bg-[#1D1F20] text-white hover:bg-black"
+                >
+                  <FileText className="w-4 h-4" /> Unduh PDF
+                </button>
+              </div>
+              </div>
             </div>
 
             {/* Ringkasan laba rugi: satu wadah, dibagi garis tipis */}
@@ -1598,21 +1760,21 @@ export default function App() {
               <div className="bg-white p-4 sm:p-5">
                 <p className="text-xs text-[#6B6B6B]">Uang masuk</p>
                 <p className="text-2xl sm:text-3xl font-bold num mt-1.5 text-[#141414]">
-                  {formatIDR(financials.realCashIn)}
+                  {formatIDR(reportFinancials.realCashIn)}
                 </p>
                 <p className="text-xs text-[#6B6B6B] mt-1.5">Sudah lunas</p>
               </div>
               <div className="bg-white p-4 sm:p-5">
                 <p className="text-xs text-[#6B6B6B]">Piutang</p>
                 <p className="text-2xl sm:text-3xl font-bold num mt-1.5 text-[#141414]">
-                  {formatIDR(financials.unpaidReceivables)}
+                  {formatIDR(reportFinancials.unpaidReceivables)}
                 </p>
                 <p className="text-xs text-[#6B6B6B] mt-1.5">Belum dibayar</p>
               </div>
               <div className="bg-white p-4 sm:p-5">
                 <p className="text-xs text-[#6B6B6B]">Belanja bahan</p>
                 <p className="text-2xl sm:text-3xl font-bold num mt-1.5 text-[#141414]">
-                  {formatIDR(financials.totalExpenses)}
+                  {formatIDR(reportFinancials.totalExpenses)}
                 </p>
                 <p className="text-xs text-[#6B6B6B] mt-1.5">Bahan baku & kemasan</p>
               </div>
@@ -1620,10 +1782,10 @@ export default function App() {
                 <p className="text-xs text-[#6B6B6B]">Kas bersih</p>
                 <p
                   className={`text-2xl sm:text-3xl font-bold num mt-1.5 ${
-                    financials.netCash < 0 ? 'text-[#C4242A]' : 'text-[#141414]'
+                    reportFinancials.netCash < 0 ? 'text-[#C4242A]' : 'text-[#141414]'
                   }`}
                 >
-                  {formatIDR(financials.netCash)}
+                  {formatIDR(reportFinancials.netCash)}
                 </p>
                 <p className="text-xs text-[#6B6B6B] mt-1.5">Setelah belanja</p>
               </div>
@@ -1723,21 +1885,10 @@ export default function App() {
                   <thead className="text-xs text-[#6B6B6B] border-b border-[#E6E5E2]"><tr><th className="px-4 py-3 font-normal">Outlet</th><th className="px-4 py-3 font-normal text-right">Titip</th><th className="px-4 py-3 font-normal text-right">Retur</th><th className="px-4 py-3 font-normal text-right">Terjual</th><th className="px-4 py-3 font-normal text-right">Dibayar</th><th className="px-4 py-3 font-normal text-right">Belum dibayar</th></tr>
                   </thead>
                   <tbody className="divide-y divide-[#F0EFEC]">
-                    {outlets.map((o) => {
-                      const ob = enrichedBatches.filter((b) => b.outlet_id === o.id);
-                      const totalDrop = ob.reduce((s, b) => s + b.qty_drop, 0);
-                      const totalRet = ob.reduce((s, b) => s + (b.qty_returned || 0), 0);
-                      const totalSold = ob.reduce((s, b) => s + b.qty_sold, 0);
-                      const paidAmt = ob
-                        .filter((b) => b.status === 'RECONCILED' && b.payment_status === 'PAID')
-                        .reduce((s, b) => s + b.total_bill, 0);
-                      const unpaidAmt = ob
-                        .filter((b) => b.status === 'RECONCILED' && b.payment_status === 'UNPAID')
-                        .reduce((s, b) => s + b.total_bill, 0);
-
+                    {outletRecap.map((r) => {
                       return (
-                        <tr key={o.id} className="hover:bg-[#F4F3F0]">
-                          <td className="px-4 py-3 text-[#141414]">{o.name}</td><td className="px-4 py-3 text-right num">{totalDrop} cup</td><td className="px-4 py-3 text-right num">{totalRet} cup</td><td className="px-4 py-3 text-right num">{totalSold} cup</td><td className="px-4 py-3 text-right num text-[#6B6B6B]">{formatIDR(paidAmt)}</td><td className={`px-4 py-3 text-right num ${unpaidAmt > 0 ? 'text-[#92400E] font-medium' : 'text-[#6B6B6B]'}`}>{formatIDR(unpaidAmt)}</td>
+                        <tr key={r.id} className="hover:bg-[#F4F3F0]">
+                          <td className="px-4 py-3 text-[#141414]">{r.name}</td><td className="px-4 py-3 text-right num">{r.drop} cup</td><td className="px-4 py-3 text-right num">{r.ret} cup</td><td className="px-4 py-3 text-right num">{r.sold} cup</td><td className="px-4 py-3 text-right num text-[#6B6B6B]">{formatIDR(r.paid)}</td><td className={`px-4 py-3 text-right num ${r.unpaid > 0 ? 'text-[#92400E] font-medium' : 'text-[#6B6B6B]'}`}>{formatIDR(r.unpaid)}</td>
                         </tr>
                       );
                     })}
